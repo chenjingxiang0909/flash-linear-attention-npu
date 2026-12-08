@@ -43,6 +43,7 @@ KNOWN_CONTRACTS = {
 EXECUTE_ALIASES = {
     "aclnnCausalConv1dTensor": "aclnnCausalConv1d",
     "aclnnCausalConv1dBwdTensor": "aclnnCausalConv1dBwd",
+    "aclnnMegaGdnPrefillTensor": "aclnnMegaGdnPrefill",
 }
 
 

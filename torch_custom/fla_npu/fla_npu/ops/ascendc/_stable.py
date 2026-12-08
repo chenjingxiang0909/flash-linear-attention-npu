@@ -79,6 +79,7 @@ _INCREMENT_VERSION = None
 _LAYOUT_CODES = {"BSND": 0, "BNSD": 1, "TND": 2, "NTD": 3}
 
 _ENUM = {
+    "npu_mega_gdn_prefill": {"qkvz_layout": {"flat": 0, "interleaved": 1}},
     "npu_causal_conv1d_bwd": {"input_layout": {"BSND": 0, "BNSD": 1, "TND": 2, "NTD": 3, "BSH": 4}},
     "npu_chunk_fwd_o": {"output_layout": _LAYOUT_CODES},
     "npu_chunk_gated_delta_rule_fwd": {"layout": _LAYOUT_CODES},
@@ -2378,3 +2379,88 @@ def npu_pre_process_fwd_kernel_merged(k, w, u, g=None, *, gk=None, bg=None,
         64 if chunk_size is None else int(chunk_size),
         _current_stream_ptr(),
     )
+
+
+def npu_mega_gdn_prefill(
+    x, qkvz_weight, qkvz_scale,
+    ba_weight, ba_scale, conv_weight, a_log, dt_bias, gated_norm_weight,
+    out_proj_weight, out_proj_scale, conv_cache, ssm_cache, state_indices,
+    has_initial_state, query_start_loc, *, num_k_heads, num_v_heads,
+    head_k_dim, head_v_dim, qkvz_layout, eps,
+):
+    """Run packed Qwen3 GDN prefill and update the selected convolution and SSM slots."""
+    import math
+    import torch
+    import torch_npu
+
+    if not isinstance(x, torch.Tensor) or x.device.type != "npu":
+        raise ValueError("x must be an NPU tensor")
+    if x.ndim != 2 or not 0 < x.shape[0] <= 2**31 - 1:
+        raise ValueError("x must have shape [S,H] with positive INT32-addressable S")
+    s, h = x.shape
+    k, v = num_k_heads, num_v_heads
+    if (h, k, v) not in {(2048, 16, 32), (4096, 2, 8), (5120, 8, 24)}:
+        raise ValueError(f"unsupported (hidden_size, num_k_heads, num_v_heads)={(h, k, v)}")
+    if (head_k_dim, head_v_dim) != (128, 128):
+        raise ValueError("head_k_dim and head_v_dim must be 128")
+    if qkvz_layout not in ("flat", "interleaved"):
+        raise ValueError("qkvz_layout must be flat or interleaved")
+    if not math.isfinite(eps) or eps <= 0:
+        raise ValueError("eps must be finite and positive")
+    if not isinstance(conv_cache, torch.Tensor) or conv_cache.ndim != 3 or conv_cache.shape[1] < 3:
+        raise ValueError("conv_cache must have shape [M,L,C] with L >= 3")
+    m, length = conv_cache.shape[:2]
+    if not isinstance(state_indices, torch.Tensor) or state_indices.ndim != 1:
+        raise ValueError("state_indices must be an INT32 vector")
+    n = state_indices.numel()
+    if n < 1 or n > min(s, m):
+        raise ValueError("state_indices must select N slots where 1 <= N <= min(S,M)")
+    c, z = (2*k + v)*128, v*128
+    bf = torch.bfloat16
+
+    def check(name, t, shape, dtype):
+        if not isinstance(t, torch.Tensor) or t.dtype != dtype or t.shape != shape:
+            raise ValueError(f"{name} must have dtype {dtype} and shape {shape}")
+        if t.device != x.device or not t.is_contiguous():
+            raise ValueError(f"{name} must be contiguous on {x.device}")
+        fmt = torch_npu.get_npu_format(t)
+        if fmt not in (0, 2, "ND", "NCHW"):
+            raise ValueError(f"{name} must use dense ND storage, got {fmt}")
+
+    for name, t, shape, dtype in (
+        ("x", x, (s,h), bf),
+        ("conv_weight", conv_weight, (4,c), bf), ("a_log", a_log, (v,), torch.float32),
+        ("dt_bias", dt_bias, (v,), torch.float32), ("gated_norm_weight", gated_norm_weight, (128,), bf),
+        ("conv_cache", conv_cache, (m,length,c), bf), ("ssm_cache", ssm_cache, (m,v,128,128), torch.float32),
+        ("state_indices", state_indices, (n,), torch.int32), ("has_initial_state", has_initial_state, (n,), torch.bool),
+        ("query_start_loc", query_start_loc, (n+1,), torch.int32),
+    ):
+        check(name, t, shape, dtype)
+    scales = []
+    for name, weight, scale, i, j in (
+        ("qkvz", qkvz_weight, qkvz_scale, h, c + z),
+        ("ba", ba_weight, ba_scale, h, 2*v), ("out_proj", out_proj_weight, out_proj_scale, z, h),
+    ):
+        if not isinstance(weight, torch.Tensor):
+            raise ValueError(f"{name}_weight must be a BF16 or INT8 tensor")
+        if weight.dtype == torch.int8:
+            check(f"{name}_weight", weight, (i,j), torch.int8)
+            check(f"{name}_scale", scale, (j,), bf)
+            scales.append(scale)
+        else:
+            check(f"{name}_weight", weight, (j,i), bf)
+            scales.append(None)
+    with torch.npu.device(x.device):
+        indices_cpu = state_indices.cpu()
+        starts_cpu = query_start_loc.cpu()
+        slots, starts = indices_cpu.tolist(), starts_cpu.tolist()
+        if min(slots) < 0 or max(slots) >= m or len(set(slots)) != n:
+            raise ValueError("state_indices must select distinct slots in [0, M)")
+        if starts[0] != 0 or starts[-1] != s or any(a >= b for a, b in zip(starts, starts[1:])):
+            raise ValueError("query_start_loc must strictly increase from 0 to S")
+        return _op("npu_mega_gdn_prefill")(
+            x, qkvz_weight, scales[0], ba_weight, scales[1],
+            conv_weight, a_log, dt_bias, gated_norm_weight, out_proj_weight, scales[2], conv_cache,
+            ssm_cache, indices_cpu, has_initial_state, starts_cpu, k, v, head_k_dim, head_v_dim,
+            _char_code("npu_mega_gdn_prefill", "qkvz_layout", qkvz_layout), eps, _current_stream_ptr(),
+        )

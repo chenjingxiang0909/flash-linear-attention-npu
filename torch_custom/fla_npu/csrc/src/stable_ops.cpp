@@ -40,6 +40,7 @@
 #include "stable_chunk_kda_fwd_prepare.cpp"
 #include "stable_chunk_local_cumsum.cpp"
 #include "stable_chunk_scaled_dot_kkt.cpp"
+#include "stable_mega_gdn_prefill.cpp"
 #include "stable_fast_gelu_custom.cpp"
 #include "stable_fast_gelu_custom_backward.cpp"
 #include "stable_kda_gate_cumsum.cpp"
@@ -98,6 +99,7 @@ int64_t fla_npu_stable_last_launch_stream() {
 static void register_schemas(StableLibrary& m) {
   m.def(kSchemaRecurrentGdr);
   m.def(kSchemaRecurrentKda);
+  m.def(kSchemaMegaGdnPrefill);
   m.def(kSchema_npu_fast_gelu_custom);
   m.def(kSchema_npu_fast_gelu_custom_backward);
   m.def(kSchema_kda_gate_cumsum);
@@ -143,6 +145,8 @@ static void register_implementations(StableLibrary& m) {
   m.impl("npu_recurrent_gated_delta_rule",
          &fla_npu_stable::stable::boxed_adapter<run_recurrent_gated_delta_rule>);
   m.impl("npu_recurrent_kda", &boxed_recurrent_kda);
+  m.impl("npu_mega_gdn_prefill",
+         &fla_npu_stable::stable::boxed_adapter<run_mega_gdn_prefill>);
   m.impl("npu_fast_gelu_custom",
          &fla_npu_stable::stable::boxed_adapter<run_npu_fast_gelu_custom>);
   m.impl("npu_fast_gelu_custom_backward",

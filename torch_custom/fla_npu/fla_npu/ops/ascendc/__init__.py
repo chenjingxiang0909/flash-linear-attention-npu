@@ -29,6 +29,7 @@ from ..._backend_policy import validate_backend_environment
 from . import _stable
 
 _ASCENDC_OPS = (
+    "npu_mega_gdn_prefill",
     "npu_fast_gelu_custom",
     "npu_fast_gelu_custom_backward",
     "npu_causal_conv1d",
@@ -81,6 +82,8 @@ BACKWARD_OPS = {
 # ACLNN 直接写 tensor storage 时，dispatcher 不会自动发现所有副作用。
 # 这里集中声明被修改的参数，由 direct-op wrapper 负责 grad 限制和版本计数。
 MUTATED_ARGUMENTS = {
+    "npu_mega_gdn_prefill": ("conv_cache", "ssm_cache"),
+    "mega_gdn_prefill": ("conv_cache", "ssm_cache"),
     "causal_conv1d": ("conv_states",),
     "causal_conv1d_fn": ("conv_states",),
     "causal_conv1d_update": ("conv_state",),
